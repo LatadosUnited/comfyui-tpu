@@ -274,6 +274,7 @@ from app.assets.manager import AssetManager, default_asset_manager  # imports to
 from protocol import BinaryEventTypes
 import nodes
 import comfy.model_management
+import comfy.xla_utils
 import comfyui_version
 import app.logger
 import hook_breaker_ac10a0
@@ -384,7 +385,9 @@ def prompt_worker(q, server_instance, asset_manager):
 
                 asset_manager.pause_background_scan()
                 background_scan_paused = True
+                comfy.xla_utils.prompt_started()
                 e.execute(item[2], prompt_id, extra_data, item[4])
+                comfy.xla_utils.prompt_finished()
 
                 need_gc = True
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import comfy.model_management
+import comfy.xla_utils
 from .k_diffusion import sampling as k_diffusion_sampling
 from .extra_samplers import uni_pc
 from typing import TYPE_CHECKING, Callable, NamedTuple, Any
@@ -641,6 +642,7 @@ class KSamplerX0Inpaint:
         out = self.inner_model(x, sigma, model_options=model_options, seed=seed)
         if denoise_mask is not None:
             out = out * denoise_mask + self.latent_image * latent_mask
+        comfy.xla_utils.mark_step()  # XLA: one compiled graph per model evaluation
         return out
 
 def simple_scheduler(model_sampling, steps):
@@ -1248,6 +1250,7 @@ class CFGGuider:
     def outer_sample(self, noise, latent_image, sampler, sigmas, denoise_mask=None, callback=None, disable_pbar=False, seed=None, latent_shapes=None):
         self.inner_model, self.conds, self.loaded_models = comfy.sampler_helpers.prepare_sampling(self.model_patcher, noise.shape, self.conds, self.model_options)
         device = self.model_patcher.load_device
+        comfy.xla_utils.prepare_diffusion_model(self.model_patcher)
 
         multigpu_patchers = comfy.sampler_helpers.prepare_model_patcher_multigpu_clones(self.model_patcher, self.loaded_models, self.model_options)
 

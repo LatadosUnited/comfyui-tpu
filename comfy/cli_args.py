@@ -173,6 +173,19 @@ vram_group.add_argument("--lowvram", action="store_true", help="Doesn't do anyth
 vram_group.add_argument("--novram", action="store_true", help="When lowvram isn't enough.")
 vram_group.add_argument("--cpu", action="store_true", help="To use the CPU for everything (slow).")
 
+xla_group = parser.add_mutually_exclusive_group()
+xla_group.add_argument("--tpu", action="store_true", help="Run on a Google TPU with the native TorchTPU backend (pip install torch_tpu). Uses one TPU device per ComfyUI process.")
+xla_group.add_argument("--xla", action="store_true", help="Run on an XLA device (Google TPU) through the deprecated PyTorch/XLA backend. Uses a single TPU chip.")
+xla_group.add_argument("--xla-spmd", action="store_true", help="Run on all local TPU chips with PyTorch/XLA SPMD. Batches are split across chips (data parallel); add --xla-shard-weights to also split the weights.")
+parser.add_argument("--xla-shard-weights", action="store_true", help="With --xla-spmd: shard diffusion model weights across chips (FSDP style) instead of replicating them. Experimental.")
+parser.add_argument("--tpu-device", type=str, default=None, metavar="IDS", help="With --tpu: which TPU device(s) this process may see (sets TPU_VISIBLE_DEVICES), e.g. 0. Run one ComfyUI per device to use several chips.")
+parser.add_argument("--tpu-fuse", action="store_true", help="With --tpu: defer and fuse eager ops into larger compiled blocks (TORCH_TPU_DEFER_AND_FUSE=1). Usually faster.")
+parser.add_argument("--tpu-cache-dir", type=str, default=None, help="With --tpu: persistent compilation cache directory (TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT). Can be a local path or gs:// URL.")
+parser.add_argument("--tpu-vram-gb", type=float, default=None, help="With --tpu: override the HBM size (GB) ComfyUI assumes for the TPU device.")
+parser.add_argument("--xla-cache-dir", type=str, default=None, help="Directory for the persistent XLA compilation cache. Reusing it across sessions skips recompiling graphs. Default: <system temp>/comfyui_xla_cache. Use 'none' to disable.")
+parser.add_argument("--xla-vram-gb", type=float, default=None, help="Override the memory (GB) ComfyUI assumes each XLA device has, if it cannot be queried.")
+parser.add_argument("--xla-debug-metrics", action="store_true", help="Log a PyTorch/XLA metrics report (compilations, transfers) after each prompt.")
+
 parser.add_argument("--reserve-vram", type=float, default=None, help="Set the amount of vram in GB you want to reserve for use by your OS/other software. By default some amount is reserved depending on your OS.")
 parser.add_argument("--vram-headroom", type=float, default=0, help="Set the amount of vram in GB for DynamicVRAM to maintain as extra headroom above default. ComfyUI will try and keep this much VRAM completely free and unused, even counting VRAM from other apps.")
 parser.add_argument("--disable-nvml-pressure", action="store_true", help="Use CUDA instead of NVML for DynamicVRAM memory pressure.")
@@ -333,7 +346,25 @@ elif args.fast == []:
 else:
     args.fast = set(args.fast)
 
+# TorchTPU reads its settings once, when torch first initializes the "tpu" device, so they
+# must be in the environment before anything imports torch.
+if args.tpu:
+    if args.tpu_device is not None:
+        os.environ["TPU_VISIBLE_DEVICES"] = args.tpu_device
+        if args.tpu_device.isdigit():
+            # One chip per process: libtpu also needs its own process bounds and port per process.
+            os.environ.setdefault("TPU_VISIBLE_CHIPS", args.tpu_device)
+            os.environ.setdefault("TPU_CHIPS_PER_PROCESS_BOUNDS", "1,1,1")
+            os.environ.setdefault("TPU_PROCESS_BOUNDS", "1,1,1")
+            os.environ.setdefault("TPU_PROCESS_PORT", str(8476 + int(args.tpu_device)))
+    if args.tpu_fuse:
+        os.environ.setdefault("TORCH_TPU_DEFER_AND_FUSE", "1")
+    if args.tpu_cache_dir is not None:
+        os.environ.setdefault("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", args.tpu_cache_dir)
+
 def enables_dynamic_vram():
+    if args.tpu or args.xla or args.xla_spmd:
+        return False  # DynamicVRAM (comfy-aimdo) is CUDA/ROCm only.
     if args.enable_dynamic_vram:
         return True
     return not args.disable_dynamic_vram and not args.highvram and not args.gpu_only and not args.novram and not args.cpu

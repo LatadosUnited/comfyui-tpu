@@ -55,6 +55,8 @@ class CPUState(Enum):
     GPU = 0
     CPU = 1
     MPS = 2
+    XLA = 3
+    TPU = 4
 
 # Determine VRAM State
 vram_state = VRAMState.NORMAL_VRAM
@@ -140,8 +142,33 @@ try:
 except:
     ixuca_available = False
 
+import comfy.xla_utils
+import comfy.torch_tpu_utils
+if comfy.xla_utils.ENABLED or comfy.torch_tpu_utils.ENABLED:
+    if args.cpu:
+        logging.warning("--cpu overrides --tpu/--xla/--xla-spmd.")
+    elif comfy.torch_tpu_utils.ENABLED:
+        comfy.torch_tpu_utils.init()
+        cpu_state = CPUState.TPU
+    else:
+        comfy.xla_utils.init()
+        cpu_state = CPUState.XLA
+
 if args.cpu:
     cpu_state = CPUState.CPU
+
+def xla_mode():
+    global cpu_state
+    return cpu_state == CPUState.XLA
+
+def torch_tpu_mode():
+    global cpu_state
+    return cpu_state == CPUState.TPU
+
+def tpu_mode():
+    """Any Google TPU backend (TorchTPU or PyTorch/XLA)."""
+    global cpu_state
+    return cpu_state in (CPUState.XLA, CPUState.TPU)
 
 def is_intel_xpu():
     global cpu_state
@@ -183,6 +210,10 @@ def get_torch_device():
         return torch.device("mps")
     if cpu_state == CPUState.CPU:
         return torch.device("cpu")
+    if cpu_state == CPUState.XLA:
+        return comfy.xla_utils.device()
+    if cpu_state == CPUState.TPU:
+        return comfy.torch_tpu_utils.device()
     else:
         if is_intel_xpu():
             return torch.device("xpu", torch.xpu.current_device())
@@ -301,6 +332,13 @@ def get_total_memory(dev=None, torch_total_too=False):
     if hasattr(dev, 'type') and (dev.type == 'cpu' or dev.type == 'mps'):
         mem_total = comfy.system_memory.virtual_memory_total()
         mem_total_torch = mem_total
+    elif comfy.xla_utils.is_xla_device(dev):
+        mem_used, mem_total = comfy.xla_utils.memory_info(dev)
+        mem_total_torch = mem_used
+    elif comfy.torch_tpu_utils.is_tpu_device(dev):
+        mem_total = comfy.torch_tpu_utils.total_memory(dev)
+        live = comfy.torch_tpu_utils.live_memory(dev)
+        mem_total_torch = live[0] if live is not None else 0
     else:
         if is_intel_xpu():
             stats = torch.xpu.memory_stats(dev)
@@ -365,6 +403,10 @@ except AttributeError:
 
 def is_oom(e):
     if isinstance(e, OOM_EXCEPTION):
+        return True
+    if xla_mode() and comfy.xla_utils.is_oom(e):
+        return True
+    if torch_tpu_mode() and comfy.torch_tpu_utils.is_oom(e):
         return True
     if isinstance(e, ACCELERATOR_ERROR) and (getattr(e, 'error_code', None) == 2 or "out of memory" in str(e).lower()):
         discard_cuda_async_error()
@@ -468,7 +510,7 @@ try:
         if torch_version_numeric[0] >= 2:
             if ENABLE_PYTORCH_ATTENTION == False and args.use_split_cross_attention == False and args.use_quad_cross_attention == False:
                 ENABLE_PYTORCH_ATTENTION = True
-    if is_intel_xpu() or is_ascend_npu() or is_mlu() or is_ixuca():
+    if is_intel_xpu() or is_ascend_npu() or is_mlu() or is_ixuca() or tpu_mode():
         if args.use_split_cross_attention == False and args.use_quad_cross_attention == False:
             ENABLE_PYTORCH_ATTENTION = True
 except:
@@ -585,7 +627,7 @@ if set_vram_to in (VRAMState.LOW_VRAM, VRAMState.NO_VRAM):
     vram_state = set_vram_to
 
 
-if cpu_state != CPUState.GPU:
+if cpu_state not in (CPUState.GPU, CPUState.XLA, CPUState.TPU):
     vram_state = VRAMState.DISABLED
 
 if cpu_state == CPUState.MPS:
@@ -608,6 +650,13 @@ def get_torch_device_name(device):
             return "{} {} : {}".format(device, torch.cuda.get_device_name(device), allocator_backend)
         elif device.type == "xpu":
             return "{} {}".format(device, torch.xpu.get_device_name(device))
+        elif device.type == "tpu":
+            try:
+                return "{} {} (TorchTPU)".format(device, torch.tpu.get_device_properties(device).name)
+            except Exception:
+                return "{} (TorchTPU)".format(device)
+        elif device.type == "xla":
+            return "{} (PyTorch/XLA{})".format(device, ", SPMD over {} devices".format(comfy.xla_utils.device_count()) if comfy.xla_utils.SPMD else "")
         else:
             return "{}".format(device.type)
     elif is_intel_xpu():
@@ -1232,6 +1281,8 @@ def text_encoder_device():
         return get_torch_device()
     if comfy.memory_management.aimdo_enabled:
         return get_torch_device()
+    elif tpu_mode() and vram_state in (VRAMState.HIGH_VRAM, VRAMState.NORMAL_VRAM):
+        return get_torch_device()
     elif vram_state in (VRAMState.HIGH_VRAM, VRAMState.NORMAL_VRAM):
         if should_use_fp16(prioritize_performance=False):
             return get_torch_device()
@@ -1271,6 +1322,9 @@ def text_encoder_dtype(device=None):
 
     if is_device_cpu(device):
         return torch.float16
+
+    if tpu_mode():
+        return torch.bfloat16  # TPUs compute natively in bf16, fp16 is emulated.
 
     return torch.float16
 
@@ -1362,6 +1416,8 @@ def device_supports_non_blocking(device):
         return True
     if is_device_mps(device):
         return False #pytorch bug? mps doesn't support non blocking
+    if comfy.xla_utils.is_xla_device(device) or comfy.torch_tpu_utils.is_tpu_device(device):
+        return False
     if is_intel_xpu(): #xpu does support non blocking but it is slower on iGPUs for some reason so disable by default until situation changes
         return False
     if args.deterministic: #TODO: figure out why deterministic breaks non blocking from gpu to cpu (previews)
@@ -1934,6 +1990,22 @@ def get_free_memory(dev=None, torch_free_too=False):
     if hasattr(dev, 'type') and (dev.type == 'cpu' or dev.type == 'mps'):
         mem_free_total = comfy.system_memory.virtual_memory_available()
         mem_free_torch = mem_free_total
+    elif comfy.xla_utils.is_xla_device(dev):
+        mem_used, mem_total = comfy.xla_utils.memory_info(dev)
+        mem_free_total = max(0, mem_total - mem_used)
+        mem_free_torch = 0
+    elif comfy.torch_tpu_utils.is_tpu_device(dev):
+        mem_total = comfy.torch_tpu_utils.total_memory(dev)
+        live = comfy.torch_tpu_utils.live_memory(dev)
+        if live is not None:
+            mem_reserved, mem_active = live
+            mem_free_torch = mem_reserved - mem_active
+            mem_free_total = max(0, mem_total - mem_reserved) + mem_free_torch
+        else:
+            # No allocator stats: count what ComfyUI itself has put on the device.
+            used = sum(m.model_loaded_memory() for m in current_loaded_models if m.device == dev)
+            mem_free_torch = 0
+            mem_free_total = max(0, mem_total - used)
     else:
         if is_intel_xpu():
             stats = torch.xpu.memory_stats(dev)
@@ -2016,6 +2088,9 @@ def should_use_fp16(device=None, model_params=0, prioritize_performance=True, ma
     if FORCE_FP32:
         return False
 
+    if tpu_mode():
+        return False  # TPUs prefer bf16
+
     if (device is not None and is_device_mps(device)) or mps_mode():
         return True
 
@@ -2077,6 +2152,9 @@ def should_use_bf16(device=None, model_params=0, prioritize_performance=True, ma
     if FORCE_FP32:
         return False
 
+    if tpu_mode():
+        return True
+
     if (device is not None and is_device_mps(device)) or mps_mode():
         if mac_version() < (14,):
             return False
@@ -2125,6 +2203,9 @@ def supports_fp8_compute(device=None):
 
     if SUPPORT_FP8_OPS:
         return True
+
+    if tpu_mode():
+        return False  # fp8 weights are upcast to bf16 for compute on TPU
 
     if not is_nvidia():
         return False
@@ -2209,6 +2290,9 @@ def supports_int8_compute(device=None):
     if is_ixuca():
         return False
 
+    if tpu_mode():
+        return False
+
     return not slow_int8_compute(device)
 
 def extended_fp16_support():
@@ -2224,7 +2308,9 @@ def lora_compute_dtype(device):
     if dtype is not None:
         return dtype
 
-    if should_use_fp16(device):
+    if tpu_mode():
+        dtype = torch.bfloat16
+    elif should_use_fp16(device):
         dtype = torch.float16
     else:
         dtype = torch.float32
@@ -2234,6 +2320,12 @@ def lora_compute_dtype(device):
 
 def synchronize():
     if cpu_mode():
+        return
+    if xla_mode():
+        comfy.xla_utils.wait()
+        return
+    if torch_tpu_mode():
+        comfy.torch_tpu_utils.synchronize()
         return
     if is_intel_xpu():
         torch.xpu.synchronize()
@@ -2246,6 +2338,13 @@ def synchronize():
 
 def soft_empty_cache(force=False):
     if cpu_mode():
+        return
+    if xla_mode():
+        # No allocator cache to empty; device buffers are freed when their tensors die.
+        comfy.xla_utils.mark_step()
+        return
+    if torch_tpu_mode():
+        comfy.torch_tpu_utils.empty_cache()
         return
     global cpu_state
     if cpu_state == CPUState.MPS:

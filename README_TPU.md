@@ -13,7 +13,7 @@ O código específico de cada backend está em [comfy/torch_tpu_utils.py](comfy/
 
 ## Kaggle
 
-Abra [kaggle/comfyui_tpu_kaggle.ipynb](kaggle/comfyui_tpu_kaggle.ipynb) no Kaggle, escolha *Accelerator: TPU VM v5e-8* e ligue a internet. Como o repositório é privado, salve também um token de leitura do GitHub nos Secrets do Kaggle com o nome `GITHUB_TOKEN`. O notebook faz o seguinte:
+Abra [kaggle/comfyui_tpu_kaggle.ipynb](kaggle/comfyui_tpu_kaggle.ipynb) no Kaggle, escolha *Accelerator: TPU VM v5e-8* e ligue a internet. O notebook faz o seguinte:
 - cria um ambiente com Python 3.12, porque o TorchTPU pede 3.11 ou mais novo;
 - instala o backend escolhido;
 - baixa os modelos;
